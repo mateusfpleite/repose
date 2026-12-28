@@ -82,18 +82,17 @@ maxFocusWindows =
 type alias Model =
     { currentPage : Page
     , pauseCountdown : Int
-    , pauseDuration : Int
     , timerRemaining : Int
     , message : String
-    , intervalMinutes : Int
     , dndActive : Bool
     , dndRemaining : Int
     , isOverlay : Bool
     -- Settings lock state
     , settingsLockState : SettingsLockState
     , showDialog : Bool
-    , lastSavedInterval : Int
-    , lastSavedDuration : Int
+    , savedRhythm : Rhythm
+    , settingsDraft : Maybe Rhythm
+    , settingsVisit : Int
     -- Toast notification
     , toastMessage : Maybe String
     , toastVisible : Bool
@@ -151,18 +150,17 @@ init : Flags -> ( Model, Cmd Msg )
 init flags =
     ( { currentPage = if flags.isOverlay then PausePage else StatusPage
       , pauseCountdown = 30
-      , pauseDuration = defaultRhythm.duration
       , timerRemaining = 0
       , message = "Stand up. Stretch. Your work isn't going anywhere."
-      , intervalMinutes = defaultRhythm.interval
       , dndActive = False
       , dndRemaining = 2
       , isOverlay = flags.isOverlay
       -- Settings lock
       , settingsLockState = Unlocked
       , showDialog = False
-      , lastSavedInterval = defaultRhythm.interval
-      , lastSavedDuration = defaultRhythm.duration
+      , savedRhythm = defaultRhythm
+      , settingsDraft = Nothing
+      , settingsVisit = 0
       -- Toast
       , toastMessage = Nothing
       , toastVisible = False
@@ -210,7 +208,7 @@ update msg model =
 
         GoToSettings ->
             -- Reload config so a new day's unlock shows up without restarting
-            ( { model | currentPage = SettingsPage }
+            ( { model | currentPage = SettingsPage, settingsDraft = Nothing, settingsVisit = model.settingsVisit + 1 }
             , sendToJs (Encode.object [ ( "action", Encode.string "loadConfig" ) ])
             )
 
@@ -218,7 +216,11 @@ update msg model =
             ( { model | currentPage = StatusPage }, Cmd.none )
 
         SelectPreset interval duration ->
-            ( { model | intervalMinutes = interval, pauseDuration = duration }, Cmd.none )
+            if model.saving || model.dailyPlan.personalLocked then
+                ( model, Cmd.none )
+
+            else
+                ( { model | settingsDraft = Just (Rhythm interval duration) }, Cmd.none )
 
         SaveSettings ->
             case model.settingsLockState of
@@ -256,11 +258,10 @@ update msg model =
             )
 
         DismissDialog ->
-            -- Reset sliders to last saved values and close dialog
+            -- Discard the unconfirmed preset.
             ( { model
                 | showDialog = False
-                , intervalMinutes = model.lastSavedInterval
-                , pauseDuration = model.lastSavedDuration
+                , settingsDraft = Nothing
               }
             , Cmd.none
             )
@@ -339,6 +340,10 @@ update msg model =
 
 saveSettings : Model -> ( Model, Cmd Msg )
 saveSettings model =
+    let
+        rhythm =
+            Maybe.withDefault model.savedRhythm model.settingsDraft
+    in
     if model.dailyPlan.personalLocked || model.saving then
         ( model, Cmd.none )
 
@@ -347,8 +352,9 @@ saveSettings model =
         , sendToJs
             (Encode.object
                 [ ( "action", Encode.string "saveConfig" )
-                , ( "interval", Encode.int model.intervalMinutes )
-                , ( "pauseDuration", Encode.int model.pauseDuration )
+                , ( "interval", Encode.int rhythm.interval )
+                , ( "pauseDuration", Encode.int rhythm.duration )
+                , ( "settingsVisit", Encode.int model.settingsVisit )
                 ]
             )
         )
@@ -371,7 +377,7 @@ openDailyPlan : Model -> Model
 openDailyPlan model =
     let
         current =
-            Rhythm model.lastSavedInterval model.lastSavedDuration
+            model.savedRhythm
 
         initial =
             model.dailyPlan.rememberedPersonal
@@ -443,7 +449,7 @@ type JsMessage
     = TimerTick Int
     | ShowStatus
     | ShowPause Int
-    | ConfigSaved
+    | ConfigSaved Int
     | ConfigLoaded Int Int Int
     | DndStatus Bool Int
     | DailyPlanLoaded DailyPlan
@@ -469,7 +475,7 @@ decodeJsMessage =
                         Decode.map ShowPause (Decode.field "duration" Decode.int)
 
                     "configSaved" ->
-                        Decode.succeed ConfigSaved
+                        Decode.map ConfigSaved (Decode.field "settingsVisit" Decode.int)
 
                     "configLoaded" ->
                         Decode.map3 ConfigLoaded
@@ -554,10 +560,15 @@ handleJsMessage jsMsg model =
             , Cmd.none
             )
 
-        ConfigSaved ->
+        ConfigSaved visit ->
             ( { model
                 | saving = False
-                , currentPage = StatusPage
+                , currentPage =
+                    if model.currentPage == SettingsPage && model.settingsVisit == visit then
+                        StatusPage
+
+                    else
+                        model.currentPage
                 , toastVisible = True
                 , toastMessage =
                     Just (if model.settingsLockState == FullyLocked then
@@ -571,10 +582,7 @@ handleJsMessage jsMsg model =
 
         ConfigLoaded interval pauseDuration settingsChangesToday ->
             ( { model
-                | intervalMinutes = interval
-                , pauseDuration = pauseDuration
-                , lastSavedInterval = interval
-                , lastSavedDuration = pauseDuration
+                | savedRhythm = Rhythm interval pauseDuration
                 , settingsLockState = lockStateFromChanges settingsChangesToday
               }
             , Cmd.none
@@ -773,10 +781,14 @@ viewStatus model =
 
 viewSettings : Model -> Html Msg
 viewSettings model =
+    let
+        selected =
+            Maybe.withDefault model.savedRhythm model.settingsDraft
+    in
     div [ class "container settings" ]
         [ h1 [] [ text "Settings" ]
         , p [ class "field-value" ]
-            [ text ("A " ++ String.fromInt model.pauseDuration ++ "s break every " ++ String.fromInt model.intervalMinutes ++ " min") ]
+            [ text ("A " ++ String.fromInt selected.duration ++ "s break every " ++ String.fromInt selected.interval ++ " min") ]
         , if model.dailyPlan.personalLocked then
             p [ class "text-muted" ] [ text "Your personal rhythm is locked until tomorrow." ]
           else
@@ -786,7 +798,7 @@ viewSettings model =
                 (\rhythm ->
                     button
                         [ class "btn btn-secondary"
-                        , disabled (model.dailyPlan.personalLocked || (rhythm.interval == model.intervalMinutes && rhythm.duration == model.pauseDuration))
+                        , disabled (model.saving || model.dailyPlan.personalLocked || rhythm == selected)
                         , onClick (SelectPreset rhythm.interval rhythm.duration)
                         ]
                         [ text (rhythmLabel rhythm ++ (if rhythm == defaultRhythm then " (default)" else "")) ]
@@ -808,7 +820,7 @@ viewSettingsDialog model =
                 FirstWarning ->
                     [ h2 [] [ text "Nice try." ]
                     , p []
-                        [ text ("You already picked " ++ String.fromInt model.lastSavedInterval ++ " minutes today. ")
+                        [ text ("You already picked " ++ String.fromInt model.savedRhythm.interval ++ " minutes today. ")
                         , text "Commitment is hard, I know."
                         ]
                     , div [ class "buttons" ]
@@ -943,7 +955,7 @@ viewRhythmEditor model =
                 ]
           else
             p [ class "text-muted" ]
-                [ text ("Keep current rhythm: " ++ rhythmLabel (Rhythm model.lastSavedInterval model.lastSavedDuration)) ]
+                [ text ("Keep current rhythm: " ++ rhythmLabel model.savedRhythm) ]
         ]
 
 
