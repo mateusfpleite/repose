@@ -1,0 +1,26 @@
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    volumes:
+      - .:/app
+      - cargo-cache:/root/.cargo/registry
+      - target-cache:/app/src-tauri/target
+      # X11 for GUI
+      - /tmp/.X11-unix:/tmp/.X11-unix
+    environment:
+      - DISPLAY=${DISPLAY}
+      - CARGO_HOME=/root/.cargo
+      - XCURSOR_THEME=Adwaita
+      - XCURSOR_SIZE=24
+    network_mode: host
+    stdin_open: true
+    tty: true
+    # For GPU acceleration (optional)
+    # devices:
+    #   - /dev/dri:/dev/dri
+
+volumes:
+  cargo-cache:
+  target-cache:

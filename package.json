@@ -1,0 +1,23 @@
+{
+  "name": "repose",
+  "version": "0.1.0",
+  "description": "Desktop app that forces healthy breaks",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "concurrently \"npm run elm:watch\" \"tauri dev\"",
+    "build": "npm run elm:build && tauri build",
+    "build:docker": "./build.sh",
+    "elm:build": "elm make src-elm/Main.elm --output=dist/elm.js",
+    "elm:watch": "elm-watch hot",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "concurrently": "^8.2.0",
+    "elm": "0.19.1-5",
+    "elm-watch": "^1.2.0"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.0.0"
+  }
+}

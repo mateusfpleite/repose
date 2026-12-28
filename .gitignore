@@ -1,0 +1,7 @@
+node_modules/
+target/
+dist/elm.js
+elm-stuff/
+.DS_Store
+*.log
+*.pdf

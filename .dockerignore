@@ -1,0 +1,22 @@
+# Build artifacts
+src-tauri/target/
+target/
+
+# Dependencies
+node_modules/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Git
+.git/
+
+# Elm artifacts
+elm-stuff/
+
+# OS files
+.DS_Store
+Thumbs.db
