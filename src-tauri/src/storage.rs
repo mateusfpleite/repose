@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 
-use crate::daily_plan::{minute_of_day, DailyPlan, DailyPlanView, FocusWindow};
+use crate::daily_plan::{DailyPlan, DailyPlanView, FocusWindow};
 
 pub const MAX_DND_USES_PER_DAY: u32 = 2;
 pub const MAX_SETTINGS_CHANGES_PER_DAY: u32 = 2;
@@ -78,7 +78,7 @@ impl AppData {
         if expected_day != now.date_naive().to_string() {
             return Err("A new day has started. Review today’s plan before confirming".into());
         }
-        self.daily_plan.tick(now.timestamp() as u64, minute_of_day(now));
+        self.daily_plan.tick(now);
         if !self.plan_view(now).can_plan {
             return Err("Planning has closed for today".into());
         }
@@ -428,7 +428,7 @@ mod tests {
             |updated| updated.confirm_plan(&now, "2026-12-28", vec![], Some(rhythm(1, 1))),
             |_| panic!("expired plan reached storage"),
         ).is_err());
-        data.daily_plan.tick(now.timestamp() as u64, minute_of_day(&now));
+        data.daily_plan.tick(&now);
         assert!(data.daily_plan.locked);
         assert!(!data.daily_plan.personal_locked);
         data.apply_config(30, 120).unwrap();
