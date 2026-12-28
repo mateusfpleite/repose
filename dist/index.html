@@ -562,6 +562,30 @@
        DAILY PLAN
        ======================================== */
 
+    .daily-plan {
+      max-height: 100vh;
+      overflow-y: auto;
+    }
+
+    .rhythm-editor {
+      margin-bottom: var(--space-md);
+      padding: var(--space-sm) var(--space-md);
+      border: 1px solid var(--bg-elevated);
+      border-radius: var(--radius-md);
+      text-align: left;
+      font-size: 0.9rem;
+    }
+
+    .rhythm-editor legend { font-weight: 600; }
+    .rhythm-editor p { margin: var(--space-xs) 0 0; font-size: 0.85rem; }
+    .rhythm-fields label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: var(--space-sm);
+    }
+    .rhythm-fields input { flex: none; width: 5rem; }
+
     .daily-plan h1 {
       font-size: 1.35rem;
       margin-bottom: var(--space-sm);

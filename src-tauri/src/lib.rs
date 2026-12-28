@@ -7,8 +7,8 @@ mod tray;
 use chrono::Local;
 use daily_plan::{DailyPlanView, FocusWindow};
 use std::sync::Arc;
-use storage::AppData;
-use tauri::Manager;
+use storage::{AppData, Config};
+use tauri::{Emitter, Manager};
 use timer::TimerState;
 use tokio::sync::Mutex;
 
@@ -35,10 +35,12 @@ async fn set_config(
     pause_duration_seconds: u64,
 ) -> Result<(), String> {
     let mut data = state.data.lock().await;
-    let mut updated = data.clone();
-    updated.apply_config(interval_minutes, pause_duration_seconds)?;
-    storage::save_data(&app, &updated)?;
-    *data = updated;
+    let refreshed = data.save_changes(
+        &Local::now(),
+        |updated| updated.apply_config(interval_minutes, pause_duration_seconds),
+        |updated| storage::save_data(&app, updated),
+    )?;
+    notify_refresh(&app, refreshed);
     Ok(())
 }
 
@@ -96,29 +98,36 @@ async fn deactivate_dnd(
 #[tauri::command]
 async fn get_daily_plan(state: tauri::State<'_, Arc<AppState>>) -> Result<DailyPlanView, String> {
     let data = state.data.lock().await;
-    Ok(data.daily_plan.view(&Local::now()))
+    let now = Local::now();
+    let mut snapshot = data.clone();
+    snapshot.refresh(now.timestamp() as u64, &now.date_naive().to_string());
+    Ok(snapshot.plan_view(&now))
 }
 
 #[tauri::command]
 async fn save_daily_plan(
     app: AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
+    expected_day: String,
     windows: Vec<FocusWindow>,
+    personal: Option<Config>,
 ) -> Result<DailyPlanView, String> {
     let mut data = state.data.lock().await;
     let now = Local::now();
-    let mut updated = data.clone();
-    updated.refresh(now.timestamp() as u64, &now.date_naive().to_string());
-    updated
-        .daily_plan
-        .tick(now.timestamp() as u64, daily_plan::minute_of_day(&now));
-    if !updated.daily_plan.view(&now).can_plan {
-        return Err("Planning has closed for today".into());
+    let refreshed = data.save_changes(
+        &now,
+        |updated| updated.confirm_plan(&now, &expected_day, windows, personal),
+        |updated| storage::save_data(&app, updated),
+    )?;
+    notify_refresh(&app, refreshed);
+    Ok(data.plan_view(&now))
+}
+
+fn notify_refresh(app: &AppHandle, refreshed: bool) {
+    if refreshed {
+        let _ = app.emit("daily-plan-changed", ());
+        let _ = app.emit("dnd-status-changed", ());
     }
-    updated.daily_plan.lock(windows)?;
-    storage::save_data(&app, &updated)?;
-    *data = updated;
-    Ok(data.daily_plan.view(&now))
 }
 
 // Overlay Commands

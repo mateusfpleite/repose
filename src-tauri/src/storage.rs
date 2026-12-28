@@ -5,12 +5,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 
-use crate::daily_plan::DailyPlan;
+use crate::daily_plan::{minute_of_day, DailyPlan, DailyPlanView, FocusWindow};
 
 pub const MAX_DND_USES_PER_DAY: u32 = 2;
 pub const MAX_SETTINGS_CHANGES_PER_DAY: u32 = 2;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub interval_minutes: u64,
     pub pause_duration_seconds: u64,
@@ -30,6 +30,8 @@ pub struct SettingsLock {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppData {
     pub config: Config,
+    #[serde(default)]
+    pub remembered_personal: Option<Config>,
     pub dnd: DndState,
     #[serde(default)]
     pub settings_lock: SettingsLock,
@@ -62,9 +64,67 @@ impl AppData {
         changed
     }
 
+    pub fn plan_view(&self, now: &DateTime<Local>) -> DailyPlanView {
+        self.daily_plan.view(now, self.remembered_personal)
+    }
+
+    pub fn confirm_plan(
+        &mut self,
+        now: &DateTime<Local>,
+        expected_day: &str,
+        windows: Vec<FocusWindow>,
+        personal: Option<Config>,
+    ) -> Result<(), String> {
+        if expected_day != now.date_naive().to_string() {
+            return Err("A new day has started. Review today’s plan before confirming".into());
+        }
+        self.daily_plan.tick(now.timestamp() as u64, minute_of_day(now));
+        if !self.plan_view(now).can_plan {
+            return Err("Planning has closed for today".into());
+        }
+        if let Some(config) = personal {
+            if !(1..=90).contains(&config.interval_minutes)
+                || !(1..=300).contains(&config.pause_duration_seconds)
+            {
+                return Err("Choose an interval of 1–90 minutes and a break of 1–300 seconds".into());
+            }
+        }
+        self.daily_plan.lock(windows)?;
+        if let Some(config) = personal {
+            self.config = config;
+            self.remembered_personal = Some(config);
+            self.daily_plan.personal_locked = true;
+        }
+        Ok(())
+    }
+
+    /// Called under the profile mutex. Publish the new day and the user's
+    /// choices together only after the complete file has been replaced.
+    pub fn save_changes(
+        &mut self,
+        now: &DateTime<Local>,
+        change: impl FnOnce(&mut Self) -> Result<(), String>,
+        persist: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let mut updated = self.clone();
+        let refreshed = updated.refresh(now.timestamp() as u64, &now.date_naive().to_string());
+        change(&mut updated)?;
+        persist(&updated)?;
+        *self = updated;
+        Ok(refreshed)
+    }
+
     pub fn apply_config(&mut self, interval_minutes: u64, pause_duration_seconds: u64) -> Result<(), String> {
         if interval_minutes == 0 || pause_duration_seconds == 0 {
             return Err("Choose a positive interval and break duration".into());
+        }
+        if self.daily_plan.personal_locked {
+            if self.config.interval_minutes == interval_minutes
+                && self.config.pause_duration_seconds == pause_duration_seconds
+            {
+                return Ok(());
+            }
+            return Err("Your personal rhythm is locked until tomorrow".into());
         }
         if self.settings_lock.changes_today >= MAX_SETTINGS_CHANGES_PER_DAY {
             return Err("Settings are locked until tomorrow".to_string());
@@ -86,8 +146,7 @@ impl DndState {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            // Short interval in debug builds so pauses can be tested quickly
-            interval_minutes: if cfg!(debug_assertions) { 1 } else { 45 },
+            interval_minutes: 45,
             pause_duration_seconds: 30,
         }
     }
@@ -151,7 +210,10 @@ pub fn load_data(app: &AppHandle) -> AppData {
 }
 
 pub fn save_data(app: &AppHandle, data: &AppData) -> Result<(), String> {
-    let path = get_data_path(app);
+    write_profile(&get_data_path(app), data)
+}
+
+fn write_profile(path: &Path, data: &AppData) -> Result<(), String> {
     let content = serde_json::to_string_pretty(data)
         .map_err(|e| format!("Failed to serialize: {}", e))?;
     let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("data directory"))
@@ -224,6 +286,153 @@ mod tests {
 
         let data: AppData = serde_json::from_str(json).unwrap();
         assert_eq!(data.config.interval_minutes, 60);
+    }
+
+    fn rhythm(minutes: u64, seconds: u64) -> Config {
+        Config { interval_minutes: minutes, pause_duration_seconds: seconds }
+    }
+
+    fn morning() -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 12, 28, 9, 10, 0).single().unwrap()
+    }
+
+    #[test]
+    fn new_and_legacy_profiles_keep_their_rhythm_when_only_windows_are_confirmed() {
+        let legacy = r#"{
+            "config": {"interval_minutes":90,"pause_duration_seconds":60},
+            "dnd": {"uses_today":0,"active_until":null},
+            "daily_plan":{"windows":[],"locked":false,"opened_at":null,"reminders_shown":0}
+        }"#;
+        for (mut data, expected) in [
+            (AppData::default(), rhythm(45, 30)),
+            (serde_json::from_str(legacy).unwrap(), rhythm(90, 60)),
+        ] {
+            data.confirm_plan(&morning(), "2026-12-28", vec![], None).unwrap();
+            assert_eq!(data.config, expected);
+            assert_eq!(data.remembered_personal, None);
+            data.apply_config(30, 120).unwrap();
+            assert_eq!(data.config, rhythm(30, 120));
+            assert_eq!(data.settings_lock.changes_today, 1);
+        }
+    }
+
+    #[test]
+    fn personal_lock_survives_restart_and_midnight_releases_only_the_commitment() {
+        let now = morning();
+        let mut data = data_on("2026-12-28");
+        let personal = rhythm(90, 300);
+        data.apply_config(60, 45).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.json");
+        data.save_changes(
+            &now,
+            |updated| updated.confirm_plan(&now, "2026-12-28", vec![], Some(personal)),
+            |updated| write_profile(&path, updated),
+        ).unwrap();
+
+        let mut reopened: AppData = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(reopened.plan_view(&now).personal_locked);
+        assert_eq!(reopened.config, personal);
+        assert_eq!(reopened.plan_view(&now).remembered_personal, Some(personal));
+        assert!(reopened.apply_config(45, 30).is_err());
+        assert!(reopened.confirm_plan(&now, "2026-12-28", vec![], Some(rhythm(1, 1))).is_err());
+        assert_eq!(reopened.settings_lock.changes_today, 1);
+
+        let midnight = Local.with_ymd_and_hms(2026, 12, 29, 0, 0, 0).single().unwrap();
+        assert!(reopened.save_changes(
+            &midnight,
+            |updated| updated.apply_config(30, 120),
+            |updated| write_profile(&path, updated),
+        ).unwrap());
+        assert_eq!(reopened.settings_lock.changes_today, 1);
+        assert!(!reopened.daily_plan.personal_locked);
+        assert_eq!(reopened.remembered_personal, Some(personal));
+        assert!(reopened.confirm_plan(&midnight, "2026-12-28", vec![], Some(rhythm(1, 1))).is_err());
+        assert!(!reopened.daily_plan.locked);
+        reopened.confirm_plan(&midnight, "2026-12-29", vec![], Some(rhythm(1, 1))).unwrap();
+        assert_eq!(reopened.config, rhythm(1, 1));
+    }
+
+    #[test]
+    fn invalid_personal_values_and_failed_writes_leave_the_plan_editable() {
+        let now = morning();
+        let mut data = data_on("2026-12-28");
+        for invalid in [rhythm(0, 1), rhythm(91, 1), rhythm(1, 0), rhythm(1, 301)] {
+            assert!(data.save_changes(
+                &now,
+                |updated| updated.confirm_plan(&now, "2026-12-28", vec![], Some(invalid)),
+                |_| panic!("invalid plan reached storage"),
+            ).is_err());
+        }
+        let directory = tempfile::tempdir().unwrap();
+        assert!(data.save_changes(
+            &now,
+            |updated| updated.confirm_plan(&now, "2026-12-28", vec![], Some(rhythm(1, 1))),
+            |updated| write_profile(directory.path(), updated),
+        ).is_err());
+        assert!(!data.daily_plan.locked);
+        assert_eq!(data.daily_plan.opened_at, None);
+        assert_eq!(data.remembered_personal, None);
+        assert_eq!(data.config, rhythm(45, 30));
+    }
+
+    #[test]
+    fn competing_plan_and_settings_saves_persist_the_confirmed_personal_rhythm() {
+        let data = tokio::sync::Mutex::new(data_on("2026-12-28"));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.json");
+        let start = std::sync::Barrier::new(2);
+        let personal = rhythm(15, 150);
+        let settings_succeeded = std::thread::scope(|threads| {
+            let settings = threads.spawn(|| {
+                start.wait();
+                data.blocking_lock().save_changes(
+                    &morning(),
+                    |updated| updated.apply_config(60, 45),
+                    |updated| write_profile(&path, updated),
+                ).is_ok()
+            });
+            start.wait();
+            let now = morning();
+            data.blocking_lock().save_changes(
+                &now,
+                |updated| updated.confirm_plan(&now, "2026-12-28", vec![], Some(personal)),
+                |updated| write_profile(&path, updated),
+            ).unwrap();
+            settings.join().unwrap()
+        });
+        let stored: AppData = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored.config, personal);
+        assert_eq!(stored.remembered_personal, Some(personal));
+        assert!(stored.daily_plan.personal_locked);
+        assert_eq!(stored.settings_lock.changes_today, u32::from(settings_succeeded));
+    }
+
+    #[test]
+    fn personal_confirmation_locks_even_when_it_matches_the_active_preset() {
+        let mut data = AppData::default();
+        data.confirm_plan(&morning(), "2026-12-28", vec![], Some(data.config)).unwrap();
+        assert!(data.apply_config(30, 120).is_err());
+        assert!(data.apply_config(45, 30).is_ok());
+        assert_eq!(data.settings_lock.changes_today, 0);
+    }
+
+    #[test]
+    fn deadline_does_not_adopt_a_remembered_personal_rhythm() {
+        let now = morning();
+        let mut data = data_on("2026-12-28");
+        data.remembered_personal = Some(rhythm(1, 1));
+        data.daily_plan.opened_at = Some(now.timestamp() as u64 - 45 * 60);
+        assert!(data.save_changes(
+            &now,
+            |updated| updated.confirm_plan(&now, "2026-12-28", vec![], Some(rhythm(1, 1))),
+            |_| panic!("expired plan reached storage"),
+        ).is_err());
+        data.daily_plan.tick(now.timestamp() as u64, minute_of_day(&now));
+        assert!(data.daily_plan.locked);
+        assert!(!data.daily_plan.personal_locked);
+        data.apply_config(30, 120).unwrap();
+        assert_eq!(data.remembered_personal, Some(rhythm(1, 1)));
     }
 
     #[test]

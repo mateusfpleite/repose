@@ -91,7 +91,8 @@ app.ports.sendToJs.subscribe(async (message) => {
           intervalMinutes: message.interval,
           pauseDurationSeconds: message.pauseDuration
         });
-        console.log('Config saved');
+        await sendConfig();
+        app.ports.receiveFromJs.send({ type: 'configSaved' });
       } catch (e) {
         await sendConfig();
         app.ports.receiveFromJs.send({ type: 'dailyPlanError', message: String(e) });
@@ -108,10 +109,16 @@ app.ports.sendToJs.subscribe(async (message) => {
 
     case 'saveDailyPlan':
       try {
-        const plan = await invoke('save_daily_plan', { windows: message.windows });
+        const plan = await invoke('save_daily_plan', {
+          expectedDay: message.expectedDay,
+          windows: message.windows,
+          personal: message.personal
+        });
+        await sendConfig();
         app.ports.receiveFromJs.send({ type: 'dailyPlanSaved', plan });
       } catch (e) {
         app.ports.receiveFromJs.send({ type: 'dailyPlanError', message: String(e) });
+        await sendDailyPlan();
       }
       break;
 

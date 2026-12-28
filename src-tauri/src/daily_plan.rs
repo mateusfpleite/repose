@@ -1,6 +1,8 @@
 use chrono::{DateTime, Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 
+use crate::storage::Config;
+
 // Active period, in minutes since local midnight. Fixed until active hours become a setting.
 pub const ACTIVE_START: u32 = 9 * 60;
 pub const ACTIVE_END: u32 = 18 * 60;
@@ -31,6 +33,8 @@ impl FocusWindow {
 pub struct DailyPlan {
     pub windows: Vec<FocusWindow>,
     pub locked: bool,
+    #[serde(default)]
+    pub personal_locked: bool,
     pub opened_at: Option<u64>, // Unix timestamp when planning opened today
     pub reminders_shown: u32,
 }
@@ -39,9 +43,12 @@ pub struct DailyPlan {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyPlanView {
+    pub day: String,
     pub windows: Vec<FocusWindow>,
     pub locked: bool,
     pub can_plan: bool,
+    pub personal_locked: bool,
+    pub remembered_personal: Option<Config>,
     pub locks_at: Option<u32>,    // minute of day
     pub focus_until: Option<u32>, // minute of day
     pub active_start: u32,
@@ -110,7 +117,7 @@ impl DailyPlan {
         self.windows.iter().find(|w| w.contains(minute)).map(|w| w.end)
     }
 
-    pub fn view(&self, now: &DateTime<Local>) -> DailyPlanView {
+    pub fn view(&self, now: &DateTime<Local>, remembered_personal: Option<Config>) -> DailyPlanView {
         let minute = minute_of_day(now);
         let locks_at = self
             .locks_at()
@@ -118,8 +125,11 @@ impl DailyPlan {
             .map(|at| minute_of_day(&at));
 
         DailyPlanView {
+            day: now.date_naive().to_string(),
             windows: self.windows.clone(),
             locked: self.locked,
+            personal_locked: self.personal_locked,
+            remembered_personal,
             can_plan: !self.locked && minute < ACTIVE_END,
             locks_at,
             focus_until: self.focus_until(minute),
