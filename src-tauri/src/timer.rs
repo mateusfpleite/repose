@@ -69,8 +69,8 @@ pub async fn start_timer_loop(app: AppHandle, state: Arc<AppState>) {
         let now = Local::now();
         let seconds = now.timestamp() as u64;
         let minute = daily_plan::minute_of_day(&now);
-        let refreshed = data.refresh(seconds, &storage::today_string());
-        let event = data.daily_plan.tick(seconds, minute);
+        let refreshed = data.refresh(seconds, &now.date_naive().to_string());
+        let event = data.daily_plan.tick(&now);
         if refreshed || event.is_some() {
             save_pending = true;
             let _ = app.emit("daily-plan-changed", ());

@@ -1,5 +1,7 @@
-use chrono::{DateTime, Local, TimeZone, Timelike};
+use chrono::{DateTime, Local, Timelike};
 use serde::{Deserialize, Serialize};
+
+use crate::storage::Config;
 
 // Active period, in minutes since local midnight. Fixed until active hours become a setting.
 pub const ACTIVE_START: u32 = 9 * 60;
@@ -31,6 +33,8 @@ impl FocusWindow {
 pub struct DailyPlan {
     pub windows: Vec<FocusWindow>,
     pub locked: bool,
+    #[serde(default)]
+    pub personal_locked: bool,
     pub opened_at: Option<u64>, // Unix timestamp when planning opened today
     pub reminders_shown: u32,
 }
@@ -39,9 +43,12 @@ pub struct DailyPlan {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyPlanView {
+    pub day: String,
     pub windows: Vec<FocusWindow>,
     pub locked: bool,
     pub can_plan: bool,
+    pub personal_locked: bool,
+    pub remembered_personal: Option<Config>,
     pub locks_at: Option<u32>,    // minute of day
     pub focus_until: Option<u32>, // minute of day
     pub active_start: u32,
@@ -57,26 +64,27 @@ pub enum PlanEvent {
 impl DailyPlan {
     /// Advances planning: opens it once the active period starts, re-shows it
     /// as a reminder, and locks it with no windows when the deadline passes.
-    pub fn tick(&mut self, now: u64, minute: u32) -> Option<PlanEvent> {
+    pub fn tick(&mut self, now: &DateTime<Local>) -> Option<PlanEvent> {
         if self.locked {
             return None;
         }
 
-        let Some(opened_at) = self.opened_at else {
-            if (ACTIVE_START..ACTIVE_END).contains(&minute) {
-                self.opened_at = Some(now);
-                return Some(PlanEvent::Show);
-            }
-            return None;
-        };
-
-        let elapsed = now.saturating_sub(opened_at);
-        if elapsed >= AUTO_LOCK_SECS {
+        if self.planning_seconds_left(now) == 0 {
             self.windows.clear();
             self.locked = true;
             return Some(PlanEvent::AutoLocked);
         }
 
+        let seconds = now.timestamp() as u64;
+        let Some(opened_at) = self.opened_at else {
+            if minute_of_day(now) >= ACTIVE_START {
+                self.opened_at = Some(seconds);
+                return Some(PlanEvent::Show);
+            }
+            return None;
+        };
+
+        let elapsed = seconds.saturating_sub(opened_at);
         let next_reminder = REMINDER_SECS * (self.reminders_shown as u64 + 1);
         if self.reminders_shown < MAX_REMINDERS && elapsed >= next_reminder {
             self.reminders_shown += 1;
@@ -97,11 +105,14 @@ impl DailyPlan {
         Ok(())
     }
 
-    /// Unix timestamp when an open plan locks itself
-    pub fn locks_at(&self) -> Option<u64> {
-        match (self.locked, self.opened_at) {
-            (false, Some(opened_at)) => Some(opened_at + AUTO_LOCK_SECS),
-            _ => None,
+    fn planning_seconds_left(&self, now: &DateTime<Local>) -> u64 {
+        let until_close = u64::from((ACTIVE_END * 60).saturating_sub(now.num_seconds_from_midnight()));
+        match self.opened_at {
+            Some(opened) => {
+                let after_open = opened.saturating_add(AUTO_LOCK_SECS);
+                until_close.min(after_open.saturating_sub(now.timestamp() as u64))
+            }
+            None => until_close,
         }
     }
 
@@ -110,17 +121,20 @@ impl DailyPlan {
         self.windows.iter().find(|w| w.contains(minute)).map(|w| w.end)
     }
 
-    pub fn view(&self, now: &DateTime<Local>) -> DailyPlanView {
+    pub fn view(&self, now: &DateTime<Local>, remembered_personal: Option<Config>) -> DailyPlanView {
         let minute = minute_of_day(now);
-        let locks_at = self
-            .locks_at()
-            .and_then(|at| Local.timestamp_opt(at as i64, 0).single())
-            .map(|at| minute_of_day(&at));
+        let seconds_left = self.planning_seconds_left(now);
+        let can_plan = !self.locked && seconds_left > 0;
+        let locks_at = (can_plan && self.opened_at.is_some())
+            .then(|| (now.num_seconds_from_midnight() + seconds_left as u32) / 60);
 
         DailyPlanView {
+            day: now.date_naive().to_string(),
             windows: self.windows.clone(),
             locked: self.locked,
-            can_plan: !self.locked && minute < ACTIVE_END,
+            personal_locked: self.personal_locked,
+            remembered_personal,
+            can_plan,
             locks_at,
             focus_until: self.focus_until(minute),
             active_start: ACTIVE_START,
@@ -157,8 +171,11 @@ fn validate(windows: &[FocusWindow]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const T0: u64 = 1_000_000;
-    const MIN: u64 = 60;
+    use chrono::{Duration, TimeZone};
+
+    fn at(hour: u32, minute: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 12, 28, hour, minute, 0).single().unwrap()
+    }
 
     fn window(start: u32, end: u32) -> FocusWindow {
         FocusWindow { start, end }
@@ -166,7 +183,7 @@ mod tests {
 
     fn opened_plan() -> DailyPlan {
         let mut plan = DailyPlan::default();
-        assert_eq!(plan.tick(T0, ACTIVE_START), Some(PlanEvent::Show));
+        assert_eq!(plan.tick(&at(9, 0)), Some(PlanEvent::Show));
         plan
     }
 
@@ -174,30 +191,44 @@ mod tests {
     fn planning_opens_only_during_active_period() {
         let mut plan = DailyPlan::default();
 
-        assert_eq!(plan.tick(T0, ACTIVE_START - 1), None);
-        assert_eq!(plan.tick(T0, ACTIVE_END), None);
-        assert_eq!(plan.tick(T0, ACTIVE_START), Some(PlanEvent::Show));
-        assert_eq!(plan.tick(T0 + 1, ACTIVE_START), None);
+        assert_eq!(plan.tick(&at(8, 59)), None);
+        assert_eq!(plan.tick(&at(9, 0)), Some(PlanEvent::Show));
+        assert_eq!(plan.tick(&at(9, 1)), None);
     }
 
     #[test]
     fn planning_reminds_at_15_and_30_minutes() {
         let mut plan = opened_plan();
 
-        assert_eq!(plan.tick(T0 + 15 * MIN - 1, ACTIVE_START), None);
-        assert_eq!(plan.tick(T0 + 15 * MIN, ACTIVE_START), Some(PlanEvent::Show));
-        assert_eq!(plan.tick(T0 + 30 * MIN, ACTIVE_START), Some(PlanEvent::Show));
-        assert_eq!(plan.tick(T0 + 40 * MIN, ACTIVE_START), None);
+        assert_eq!(plan.tick(&(at(9, 15) - Duration::seconds(1))), None);
+        assert_eq!(plan.tick(&at(9, 15)), Some(PlanEvent::Show));
+        assert_eq!(plan.tick(&at(9, 30)), Some(PlanEvent::Show));
+        assert_eq!(plan.tick(&at(9, 40)), None);
     }
 
     #[test]
     fn unconfirmed_plan_locks_empty_after_45_minutes() {
         let mut plan = opened_plan();
 
-        assert_eq!(plan.tick(T0 + 45 * MIN, ACTIVE_START), Some(PlanEvent::AutoLocked));
+        assert_eq!(plan.view(&at(9, 0), None).locks_at, Some(9 * 60 + 45));
+        assert_eq!(plan.tick(&at(9, 45)), Some(PlanEvent::AutoLocked));
         assert!(plan.locked);
         assert!(plan.windows.is_empty());
         assert!(plan.lock(vec![window(600, 660)]).is_err());
+    }
+
+    #[test]
+    fn late_planning_closes_at_the_displayed_end_of_the_active_period() {
+        let mut plan = DailyPlan::default();
+        assert_eq!(plan.tick(&at(17, 50)), Some(PlanEvent::Show));
+        let last_second = at(18, 0) - Duration::seconds(1);
+        assert!(plan.view(&last_second, None).can_plan);
+        assert_eq!(plan.view(&last_second, None).locks_at, Some(ACTIVE_END));
+        assert_eq!(plan.tick(&last_second), None);
+        assert!(!plan.view(&at(18, 0), None).can_plan);
+        assert_eq!(plan.tick(&at(18, 0)), Some(PlanEvent::AutoLocked));
+        assert!(plan.locked);
+        assert_eq!(plan.tick(&at(18, 1)), None);
     }
 
     #[test]

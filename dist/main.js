@@ -13,14 +13,26 @@ const app = Elm.Main.init({
 
 console.log('Repose initialized, window:', currentWindow.label, 'isOverlay:', isOverlay);
 
+let configRequest = 0;
+
 async function sendConfig() {
+  const request = ++configRequest;
   const [interval, pauseDuration, settingsChangesToday] = await invoke('get_config');
+  if (request !== configRequest) return;
   app.ports.receiveFromJs.send({
     type: 'configLoaded',
     interval: Number(interval),
     pauseDuration: Number(pauseDuration),
     settingsChangesToday: Number(settingsChangesToday)
   });
+}
+
+async function refreshConfig() {
+  try {
+    await sendConfig();
+  } catch (e) {
+    console.error('Failed to refresh config:', e);
+  }
 }
 
 async function sendDndStatus() {
@@ -70,11 +82,7 @@ app.ports.sendToJs.subscribe(async (message) => {
       break;
 
     case 'loadConfig':
-      try {
-        await sendConfig();
-      } catch (e) {
-        console.error('Failed to load config:', e);
-      }
+      await refreshConfig();
       break;
 
     case 'closePause':
@@ -91,11 +99,13 @@ app.ports.sendToJs.subscribe(async (message) => {
           intervalMinutes: message.interval,
           pauseDurationSeconds: message.pauseDuration
         });
-        console.log('Config saved');
       } catch (e) {
-        await sendConfig();
         app.ports.receiveFromJs.send({ type: 'dailyPlanError', message: String(e) });
+        await refreshConfig();
+        break;
       }
+      await refreshConfig();
+      app.ports.receiveFromJs.send({ type: 'configSaved', settingsVisit: message.settingsVisit });
       break;
 
     case 'toggleDnd':
@@ -108,10 +118,16 @@ app.ports.sendToJs.subscribe(async (message) => {
 
     case 'saveDailyPlan':
       try {
-        const plan = await invoke('save_daily_plan', { windows: message.windows });
+        const plan = await invoke('save_daily_plan', {
+          expectedDay: message.expectedDay,
+          windows: message.windows,
+          personal: message.personal
+        });
+        await sendConfig();
         app.ports.receiveFromJs.send({ type: 'dailyPlanSaved', plan });
       } catch (e) {
         app.ports.receiveFromJs.send({ type: 'dailyPlanError', message: String(e) });
+        await sendDailyPlan();
       }
       break;
 

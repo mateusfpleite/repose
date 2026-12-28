@@ -4,8 +4,9 @@ Repose is an offline desktop break timer. Plan the parts of your day when you ne
 
 ## Using Repose
 
-- Choose a preset in Settings: a 30-second break every 45 minutes, 45 seconds every 60 minutes, or 60 seconds every 90 minutes. Existing custom schedules stay in effect until you change them.
-- Choose up to three non-overlapping focus windows between 09:00 and 18:00 local time. Saving locks the plan until tomorrow. If you leave planning open, Repose reminds you after 15 and 30 minutes and locks an empty plan after 45 minutes.
+- Settings offers a 30-second break every 45 minutes (default), 45 seconds every 60 minutes, or 2 minutes every 30 minutes. Existing schedules stay in effect until you change them, including the previous 90-minute preset.
+- Choose up to three non-overlapping focus windows between 09:00 and 18:00 local time. Saving locks the plan until tomorrow. If you leave planning open, Repose reminds you after 15 and 30 minutes and locks an empty plan after 45 minutes or at 18:00 local time, whichever comes first.
+- For a personal rhythm, choose Personal when planning the day. Enter an interval of 1–90 minutes and a minimum break of 1–300 seconds. Confirming the plan applies the pair and locks it until the next local day, even with no focus windows. Repose remembers the pair for future plans. Confirming only focus windows keeps your current rhythm and the usual Settings allowance.
 - Use the tray to open settings, take an immediate break, or activate an hour of Do Not Disturb. You have two Do Not Disturb uses per local day.
 - Closing the main window leaves the timer running in the tray. Settings, the daily plan and daily allowances are saved in `data.json` in the application's local data directory.
 
